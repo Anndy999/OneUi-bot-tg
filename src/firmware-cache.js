@@ -3,7 +3,7 @@ import {
   firmwareCacheStaleSeconds
 } from "./config.js";
 import { firmwareCacheValue, firmwareVersionFingerprint } from "./utils.js";
-import { analyzeFirmwareHistory } from "./firmware-version.js";
+import { analyzeFirmwareHistory, parseSmartHistorySequence, smartHistoryRegression } from "./firmware-version.js";
 
 function parsedTime(value) {
   const time = Date.parse(String(value || ""));
@@ -43,9 +43,7 @@ export function resultSnapshot(value) {
     android: value.android,
     buildDate: value.buildDate || value.smartHistory?.openDate || "",
     securityPatch: value.securityPatch || value.smartHistory?.securityPatch || "",
-    sequence: rawSequence !== null && rawSequence !== undefined && rawSequence !== "" && Number.isFinite(Number(rawSequence))
-      ? Number(rawSequence)
-      : null,
+    sequence: parseSmartHistorySequence(rawSequence),
     country: value.country,
     docUrl: value.docUrl,
     source: "Samsung FUS SmartHistory",
@@ -96,6 +94,9 @@ export function buildFirmwareCacheRecord(env, existing, model, csc, parsed, now 
   }
 
   const history = resultSnapshot(incoming);
+  if (isExactSmartHistory(existing?.history || existing) && smartHistoryRegression(existing, history)) {
+    return existing;
+  }
   const historyChain = mergeHistoryChain(existing, history);
   const historyAnalysis = analyzeFirmwareHistory(historyChain);
   const staleDeadline = deadlineFromFetchedAt(history.fetchedAt, firmwareCacheStaleSeconds(env), now);

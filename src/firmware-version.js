@@ -103,6 +103,37 @@ export function firmwareVersionFingerprint(value) {
   return createFirmwareVersionRecord(value).fingerprint;
 }
 
+export function parseSmartHistorySequence(value) {
+  if (value == null || String(value).trim() === "") return null;
+  const sequence = Number(value);
+  return Number.isSafeInteger(sequence) && sequence >= 0 ? sequence : null;
+}
+
+function smartHistoryOpenDate(value) {
+  const match = String(value || "").trim().match(/^(\d{4})[/-]?(\d{2})[/-]?(\d{2})(?:[ T](\d{2}:\d{2}:\d{2})(?:Z)?)?$/);
+  if (!match || Number(match[1]) < 2000) return "";
+  const date = `${match[1]}-${match[2]}-${match[3]}`;
+  const time = match[4] ? `${date}T${match[4]}` : date;
+  const timestamp = Date.parse(`${time}${match[4] ? "Z" : ""}`);
+  return Number.isFinite(timestamp) && new Date(timestamp).toISOString().startsWith(time) ? time : "";
+}
+
+export function smartHistoryRegression(previous, candidate) {
+  if (!previous?.latest) return "";
+  const previousSequence = parseSmartHistorySequence(previous.sequence ?? previous.smartHistory?.sequence);
+  const candidateSequence = parseSmartHistorySequence(candidate.sequence ?? candidate.smartHistory?.sequence);
+  if (previousSequence !== null && candidateSequence === null) return "sequence_missing";
+  if (previousSequence !== null && candidateSequence < previousSequence) return "sequence_older";
+
+  if (firmwareVersionFingerprint(previous.latest) === firmwareVersionFingerprint(candidate.latest)) return "";
+  if (previousSequence !== null && candidateSequence === previousSequence) return "sequence_conflict";
+
+  const previousDate = smartHistoryOpenDate(previous.buildDate || previous.smartHistory?.openDate);
+  const candidateDate = smartHistoryOpenDate(candidate.buildDate || candidate.smartHistory?.openDate);
+  const precision = Math.min(previousDate.length, candidateDate.length);
+  return candidateDate.slice(0, precision) < previousDate.slice(0, precision) ? "open_date_older" : "";
+}
+
 export function analyzeFirmwareHistory(historyChain) {
   const chain = Array.isArray(historyChain) ? historyChain : [];
   const current = chain.at(-1);

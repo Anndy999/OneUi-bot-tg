@@ -14,7 +14,7 @@ import {
 } from "./config.js";
 import { adminHelpParts, guideText } from "./guides.js";
 import { formatSchedule, processMonitorQueueMessage, runMonitor, runScheduledTasks } from "./monitor.js";
-import { coordinatedFirmwareQuery } from "./firmware-query-coordinator.js";
+import { coordinatedFirmwareQuery, coordinatorEnabled } from "./firmware-query-coordinator.js";
 import { scheduleInteractiveFirmwareQuery } from "./interactive-query-scheduler.js";
 import { queryFirmwareHistory, queryFirmwareHybrid } from "./samsung.js";
 import { beginTelegramInteraction, isTelegramInteractionCurrent } from "./telegram-interaction.js";
@@ -152,8 +152,7 @@ import {
   markFirmwareTargetHot,
   setL1Firmware,
   setFirmwareMemoryCache,
-  setNegativeFirmware,
-  singleFlightFirmware
+  setNegativeFirmware
 } from "./cache.js";
 import { buildFirmwareCacheRecord, isExactSmartHistory } from "./firmware-cache.js";
 import {
@@ -1822,7 +1821,7 @@ function systemMenuText(settings, env, lang = "zh") {
       "",
       `Query cache: ${settings?.enabled !== false ? "ON" : "OFF"}`,
       `Admin realtime: ${settings?.adminRealtimeEnabled ? "ON" : "OFF"}`,
-      `TTL: L1 ${l1CacheTtlSeconds(env)}s / fresh ${firmwareCacheFreshSeconds(env)}s / SWR ${queryStaleWhileRevalidateSeconds(env)}s`
+      queryCacheTimeText(env, lang)
     ].join("\n");
   }
   return [
@@ -1830,8 +1829,20 @@ function systemMenuText(settings, env, lang = "zh") {
     "",
     `查询缓存：${settings?.enabled !== false ? "开启" : "关闭"}`,
     `管理员实时查询：${settings?.adminRealtimeEnabled ? "开启" : "关闭"}`,
-    `TTL：L1 ${l1CacheTtlSeconds(env)} 秒 / 新鲜 ${firmwareCacheFreshSeconds(env)} 秒 / SWR ${queryStaleWhileRevalidateSeconds(env)} 秒`
+    queryCacheTimeText(env, lang)
   ].join("\n");
+}
+
+function queryCacheTimeText(env, lang = "zh") {
+  const fresh = firmwareCacheFreshSeconds(env);
+  if (coordinatorEnabled(env)) {
+    return lang === "en" ? `Shared query cache: up to ${fresh}s` : `共享查询缓存：最多 ${fresh} 秒`;
+  }
+  const local = l1CacheTtlSeconds(env);
+  const stale = queryStaleWhileRevalidateSeconds(env);
+  return lang === "en"
+    ? `Query cache: L1 ${local}s / fresh ${fresh}s / SWR ${stale}s`
+    : `查询缓存：L1 ${local} 秒 / 新鲜 ${fresh} 秒 / SWR ${stale} 秒`;
 }
 
 function parseAccessDecisionText(text) {
@@ -4256,8 +4267,9 @@ async function handleManualQuery(env, chatId, text, options = {}) {
   markFirmwareTargetHot(query.model, query.csc, 30 * 60);
   runBackground(options.ctx, recordFirmwareQueryDemand(env, query.model, query.csc));
   const adminRealtime = identity === "admin" && cacheSettings.adminRealtimeEnabled === true;
-  const forceRefresh = Boolean(options.refresh || refreshInfo.refresh || adminRealtime || query.version);
   const cacheDisabled = !cacheSettings.enabled;
+  const forceRefresh = Boolean(options.refresh || refreshInfo.refresh || adminRealtime || query.version || cacheDisabled);
+  const usesCoordinator = coordinatorEnabled(env);
   let downloadToken = query.version && identity === "admin" && env.FIRMWARE_KV
     ? createExactDownloadToken()
     : "";
@@ -4332,39 +4344,36 @@ async function handleManualQuery(env, chatId, text, options = {}) {
           requestedVersion: query.version,
           allowOfficialMetadataFallback: true
         })
-      : await singleFlightFirmware(query.model, query.csc, () => coordinatedFirmwareQuery(
+      : await coordinatedFirmwareQuery(
           env,
           query.model,
           query.csc,
           {
             refresh: forceRefresh,
+            allowStaleFallback: !cacheDisabled,
             role: identity === "admin" ? "admin" : "interactive"
           }
-        ));
+        );
     const coordinatorHopMs = Date.now() - coordinatorStartedAt;
-    const cacheValue = result.canonicalCache || (
-      result.parsed?.sourceType === "version_xml"
-        ? result.parsed
-        : buildFirmwareCacheRecord(
-          env,
-          staleCache,
-          query.model,
-          query.csc,
-          result.parsed
-        )
-    );
+    const previous = !query.version && !result.canonicalCache && !usesCoordinator
+      ? await getFirmwareQueryCache(env, query.model, query.csc)
+      : null;
+    const canonical = result.canonicalCache || (result.parsed?.sourceType === "version_xml"
+      ? (!cacheDisabled && isUsableStaleFirmwareCache(previous) ? previous : result.parsed)
+      : buildFirmwareCacheRecord(env, previous, query.model, query.csc, result.parsed));
+    const cacheValue = previous && canonical === previous
+      ? { ...canonical, degraded: true, fallbackUsed: true }
+      : canonical;
     if (query.version) cacheValue.requestedVersion = query.version;
-    if (!query.version && cacheSettings.enabled && cacheValue.sourceType === "smart_history") {
+    if (!query.version && !usesCoordinator && cacheSettings.enabled && !cacheValue.degraded && cacheValue.sourceType === "smart_history") {
       setL1Firmware(query.model, query.csc, cacheValue, l1CacheTtlSeconds(env));
       setFirmwareMemoryCache(query.model, query.csc, cacheValue);
-      if (!result.canonicalCache) {
-        runBackground(options.ctx, setFirmwareQueryCache(env, query.model, query.csc, cacheValue));
-      }
+      runBackground(options.ctx, setFirmwareQueryCache(env, query.model, query.csc, cacheValue));
     }
     recordQueryMetric({
       model: query.model,
       csc: query.csc,
-      cacheLayer: "miss",
+      cacheLayer: result.coordinator?.cacheLayer || (result.coordinator?.cacheHit ? "do_memory" : "miss"),
       selectedSource: cacheValue.selectedSource,
       historyMs: result.queryTiming?.historyMs,
       smartHistoryMs: result.queryTiming?.smartHistoryMs || result.queryTiming?.historyMs,
@@ -4386,10 +4395,10 @@ async function handleManualQuery(env, chatId, text, options = {}) {
   // Bound distinct live requests across all chats while sharing equivalent
   // requests. Monitoring has its own worker/queue and is intentionally not
   // part of this interactive limit.
-  const sharedQueryKey = [query.model, query.csc, query.version || "latest"].join(":");
+  const sharedQueryKey = [query.model, query.csc, query.version || (forceRefresh ? "refresh" : "latest")].join(":");
   const fetchLiveScheduled = () => scheduleInteractiveFirmwareQuery(env, sharedQueryKey, fetchLive);
 
-  if (!query.version && !forceRefresh && cacheSettings.enabled) {
+  if (!query.version && !forceRefresh && !usesCoordinator) {
     const negative = getNegativeFirmware(query.model, query.csc);
     if (negative) {
       await deliverFailure(negative);
@@ -4474,7 +4483,8 @@ async function handleManualQuery(env, chatId, text, options = {}) {
           cachedAt: kvCached.cachedAt,
           returnedAt: new Date().toISOString(),
           elapsedMs: Date.now() - startedAt,
-          lang
+          lang,
+          stale: true
         }) + (lang === "en"
           ? "\n\n⏳ Returned immediately; verifying SmartHistory in the background…"
           : "\n\n⏳ 已立即返回，正在后台核对 SmartHistory…");
@@ -4529,6 +4539,10 @@ async function handleManualQuery(env, chatId, text, options = {}) {
   } catch (error) {
     liveCompleted = true;
     if (placeholderStarted) await placeholderPromise;
+    if (!query.version && cacheSettings.enabled && !staleCache && error.code !== "FIRMWARE_SNAPSHOT_REGRESSION") {
+      const saved = await getFirmwareQueryCache(env, query.model, query.csc);
+      if (isUsableStaleFirmwareCache(saved)) staleCache = saved;
+    }
     recordQueryMetric({
       model: query.model,
       csc: query.csc,
@@ -4553,7 +4567,7 @@ async function handleManualQuery(env, chatId, text, options = {}) {
       }));
       return;
     }
-    if (isNegativeCacheable(error?.message)) {
+    if (!usesCoordinator && isNegativeCacheable(error?.message)) {
       setNegativeFirmware(query.model, query.csc, error, negativeCacheTtlSeconds(env));
     }
     await deliverFailure(error);
@@ -4701,7 +4715,7 @@ function formatCacheSettings(settings, env) {
     "",
     "总开关：" + (settings.enabled ? "开启" : "关闭"),
     "管理员实时查询：" + (settings.adminRealtimeEnabled === true ? "开启" : "关闭"),
-    "当前 TTL：L1 " + l1CacheTtlSeconds(env) + " 秒 / 新鲜 " + firmwareCacheFreshSeconds(env) + " 秒 / SWR " + queryStaleWhileRevalidateSeconds(env) + " 秒",
+    queryCacheTimeText(env),
     "",
     "说明：",
     "固件缓存按 Model / CSC 统一共享，只接受精确 CSC SmartHistory。",
@@ -5767,7 +5781,7 @@ async function formatStatus(env, chatId, identity, lang = "zh") {
         "Identity: Whitelisted user",
         `Current Time: ${formatBeijingTime(new Date(), "en")}`,
         "Query Permission: Enabled",
-        `Query Cache: L1 ${l1CacheTtlSeconds(env)}s / canonical ${firmwareCacheFreshSeconds(env)}s; recent stale History is verified in the background`
+        queryCacheTimeText(env, lang)
       ].join("\n");
     }
     return [
@@ -5777,7 +5791,7 @@ async function formatStatus(env, chatId, identity, lang = "zh") {
       "身份：已授权用户",
       `当前时间：${formatBeijingTime(new Date())}`,
       "查询权限：已开启",
-      `查询缓存：L1 ${l1CacheTtlSeconds(env)} 秒 / 权威缓存 ${firmwareCacheFreshSeconds(env)} 秒；近期旧 History 会后台核对`
+      queryCacheTimeText(env, lang)
     ].join("\n");
   }
 
@@ -5809,7 +5823,7 @@ async function formatStatus(env, chatId, identity, lang = "zh") {
     `每日管理员摘要：${summarySettings.enabled ? `开启（${String(summarySettings.hour).padStart(2, "0")}:00 北京时间）` : "关闭"}`,
     "Cron 唤醒频率：1 分钟",
     `提醒间隔：${reminderIntervalMinutes(env)} 分钟`,
-    `查询缓存：L1 ${l1CacheTtlSeconds(env)} 秒 / 权威 ${firmwareCacheFreshSeconds(env)} 秒 / SWR ${queryStaleWhileRevalidateSeconds(env)} 秒`,
+    queryCacheTimeText(env, lang),
     `监控设备数：${items.length}`,
     `授权用户数：${users.length}`,
     "更新通知：发现后仅发送一次",

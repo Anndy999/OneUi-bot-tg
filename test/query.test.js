@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { fusLaneIdFor, makeSignatureHash, parseSmartHistory, querySmartHistory, resetFusSession, resolveOfficialFirmwareDownload, resolveOfficialFirmwareVersion, resolveOfficialFirmwareVersionCandidates } from "../src/fus.js";
+import { fusLaneIdFor, makeSignatureHash, parseSmartHistory, parseSmartHistoryRows, querySmartHistory, resetFusSession, resolveOfficialFirmwareDownload, resolveOfficialFirmwareVersion, resolveOfficialFirmwareVersionCandidates } from "../src/fus.js";
 import { rankOfficialCscOptions } from "../src/csc-suggestions.js";
 import {
   clearFirmwareMemoryCaches,
@@ -23,7 +23,7 @@ import {
   setMonitorIntervalSettings,
   syncMonitorScheduler
 } from "../src/monitor-scheduler.js";
-import { FirmwareQueryCoordinator } from "../src/firmware-query-coordinator.js";
+import { FirmwareQueryCoordinator, coordinatedFirmwareQuery } from "../src/firmware-query-coordinator.js";
 import { enqueueTelegramNotification, processNotificationQueue } from "../src/notification-queue.js";
 import { queryFirmwareHybrid } from "../src/samsung.js";
 import worker, { displayFirmwareFileName, openListFirmwareUrl } from "../src/index.js";
@@ -249,6 +249,35 @@ function historyRow({
 function historyDocument(rows) {
   return `<FUSMsg><FUSBody>${rows.join("")}</FUSBody></FUSMsg>`;
 }
+
+const koreaUltraHistory = {
+  model: "SM-S948N",
+  localCsc: "KOO",
+  older: {
+    sequence: 40,
+    version: "S948NKSS6BZK1/S948NOKR6BZK1/S948NKSS6BZK1/S948NKSS6BZK1Z",
+    openDate: "2026/11/23 11:31:19"
+  },
+  current: {
+    sequence: 43,
+    version: "S948NKSU6BZK5/S948NOKR6BZK5/S948NKSU6BZK5/S948NKSU6BZK5Z",
+    openDate: "2026/12/02 05:08:46"
+  }
+};
+
+function koreaUltraRow(details) {
+  return historyRow({ model: koreaUltraHistory.model, localCsc: koreaUltraHistory.localCsc, ...details });
+}
+
+test("SmartHistory selects Korean BZK5 and distinguishes an absent sequence from zero", () => {
+  const { model, localCsc, current, older } = koreaUltraHistory;
+  const xml = historyDocument([
+    koreaUltraRow(current), koreaUltraRow(older),
+    koreaUltraRow({ ...older, sequence: "" }), koreaUltraRow({ ...older, sequence: "0" })
+  ]);
+  assert.equal(parseSmartHistory(xml, model, localCsc).latest, current.version);
+  assert.deepEqual(parseSmartHistoryRows(xml, model, localCsc).map((row) => row.sequence), [43, 40, null, 0]);
+});
 
 function versionDocument(version) {
   return `<firmware><version><latest o="16">${version}</latest></version></firmware>`;
@@ -3156,7 +3185,7 @@ async function dispatchTelegramTestUpdate(env, update, payloads) {
   for (let round = 0; round < 3; round += 1) await Promise.all([...waits]);
 }
 
-async function dispatchFirmwareQueryUpdate({ input, historyDelayMs = 0, kvRejectsWrites = false, historyRows = null, officialXml = null, telegramUnavailable = false }) {
+async function dispatchFirmwareQueryUpdate({ input, historyDelayMs = 0, kvRejectsWrites = false, historyRows = null, officialXml = null, telegramUnavailable = false, coordinatorStorage = null }) {
   const kv = memoryKv();
   const queuedNotifications = [];
   let kvWrites = 0;
@@ -3169,9 +3198,9 @@ async function dispatchFirmwareQueryUpdate({ input, historyDelayMs = 0, kvReject
   const scheduler = new MonitorScheduler({ storage: memoryDoStorage() }, { FIRMWARE_KV: kv });
   const coordinatorWaits = [];
   const coordinator = new FirmwareQueryCoordinator({
-    storage: memoryDoStorage(),
+    storage: coordinatorStorage || memoryDoStorage(),
     waitUntil(promise) { coordinatorWaits.push(promise); }
-  }, { ...env, FIRMWARE_KV: kv });
+  }, { ...env, FIRMWARE_KV: kv }, { sharedStorage: Boolean(coordinatorStorage) });
   const firmwareCoordinatorNamespace = {
     idFromName(name) { return name; },
     get() {
@@ -3255,6 +3284,55 @@ test("plain firmware input still replies when Workers KV has exhausted its daily
   assert.equal(result.telegram.some((entry) => entry.body.text?.includes("正在查询 Samsung SmartHistory")), false);
   assert.ok(result.kvWrites >= 1, "the failed canonical mirror should be attempted outside the query result path");
   assert.equal((await getMonitorItems(result.workerEnv)).length, 0);
+});
+
+test("Telegram manual query and Refresh use the confirmed Korean build across VPS processes", async () => {
+  const { model, localCsc, older, current } = koreaUltraHistory;
+  const historyRows = [koreaUltraRow(older)];
+  const storage = memoryDoStorage();
+  const { telegram, workerEnv } = await dispatchFirmwareQueryUpdate({ input: "948n koo", historyRows, coordinatorStorage: storage });
+  assert.ok(telegram.some(({ body }) => body.text?.includes(older.version)));
+
+  // A separate monitoring process updates the same PostgreSQL-backed key.
+  const monitorCoordinator = new FirmwareQueryCoordinator({ storage }, workerEnv, { sharedStorage: true });
+  historyRows.push(koreaUltraRow(current));
+  const monitored = await monitorCoordinator.fetch(new Request("https://firmware-query/query", {
+    method: "POST",
+    body: JSON.stringify({ model, csc: localCsc, role: "monitor", refresh: true })
+  }));
+  assert.equal((await monitored.json()).result.canonicalCache.latest, current.version);
+
+  const submit = async (update) => {
+    const start = telegram.length;
+    const pending = [];
+    const response = await worker.fetch(new Request("https://worker.example/telegram", {
+      method: "POST",
+      headers: { "X-Telegram-Bot-Api-Secret-Token": workerEnv.WEBHOOK_SECRET },
+      body: JSON.stringify(update)
+    }), workerEnv, { waitUntil(promise) { pending.push(promise); } });
+    assert.equal(response.status, 200);
+    for (let round = 0; round < 5; round += 1) await Promise.all(pending);
+    return telegram.slice(start).map(({ body }) => body.text).filter(Boolean).join("\n");
+  };
+  await addAllowedUser(workerEnv, "998", "test");
+  await setUserLanguage(workerEnv, "998", "zh");
+  const chat = { id: 998 };
+  const manual = await submit({ update_id: 18, message: { message_id: 2, chat, from: chat, text: "948n koo" } });
+  assert.ok(manual.includes(current.version));
+  assert.equal(manual.includes(older.version), false);
+
+  historyRows.pop();
+  const refreshChat = { id: 999 };
+  await addAllowedUser(workerEnv, "999", "test");
+  await setUserLanguage(workerEnv, "999", "zh");
+  const refresh = await submit({ update_id: 19, callback_query: {
+    id: "refresh-korea-ultra", from: refreshChat, message: { message_id: 3, chat: refreshChat },
+    data: `query:refresh:${model}:${localCsc}`
+  } });
+  assert.ok(refresh.includes(current.version));
+  assert.ok(refresh.includes("上次确认的版本"));
+  assert.equal(refresh.includes(older.version), false);
+  assert.equal((await storage.get("positive")).result.canonicalCache.latest, current.version);
 });
 
 test("slow firmware input shows a delayed placeholder and then edits it with the result", async () => {
@@ -3949,12 +4027,14 @@ test("firmware notification batch merges multiple S26 models into one recipient 
   assert.equal(after.found, false);
 });
 
-test("monitor ignores an older SmartHistory sequence and never downgrades or notifies", async () => {
+test("monitor never announces Korean BZK1 after BZK5 or replaces the confirmed build date", async () => {
   resetFusSession();
   resetStateMemoryCache();
   const kv = memoryKv();
-  const current = "S9480CURRENT4/S9480CSC4/S9480MODEM4";
-  await kv.put("firmware:last:SM-S9480:TGY", current);
+  const { model, localCsc, current, older } = koreaUltraHistory;
+  const baselineKey = `firmware:last:${model}:${localCsc}`;
+  await kv.put(baselineKey, current.version);
+  const storage = memoryDoStorage();
   const monitorEnv = {
     FIRMWARE_KV: kv,
     TELEGRAM_BOT_TOKEN: "test-token",
@@ -3962,25 +4042,23 @@ test("monitor ignores an older SmartHistory sequence and never downgrades or not
     RELEASE_WINDOW_ENABLED: "false",
     MONITOR_CONCURRENCY: "1"
   };
+  monitorEnv.FIRMWARE_QUERY_COORDINATOR = schedulerNamespace(new FirmwareQueryCoordinator({ storage }, monitorEnv));
   await setMonitorItems(monitorEnv, [{
-    model: "SM-S9480", csc: "TGY", name: "Galaxy S26 Ultra", priority: "high", enabled: true
+    model, csc: localCsc, name: "Galaxy S26 Ultra", priority: "high", enabled: true
   }]);
-  await recordMonitorSuccess(monitorEnv, "SM-S9480", "TGY", new Date("2026-09-04T03:00:00Z"), {
-    latest: current,
-    sequence: 4
+  await recordMonitorSuccess(monitorEnv, model, localCsc, new Date("2026-12-02T06:00:00Z"), {
+    latest: current.version,
+    buildDate: current.openDate,
+    sequence: current.sequence
   });
 
   let telegramCalls = 0;
+  let incomingSequence = older.sequence;
   globalThis.fetch = async (url) => {
     const value = String(url);
     if (value.includes("GenerateNonce")) return nonceResponse();
     if (value.includes("SmartHistory")) {
-      return new Response(historyDocument([historyRow({
-        sequence: "3",
-        localCsc: "TGY",
-        model: "SM-S9480",
-        version: "S9480OLDER3/S9480CSC3/S9480MODEM3"
-      })]));
+      return new Response(historyDocument([koreaUltraRow({ ...older, sequence: incomingSequence })]));
     }
     if (value.includes("api.telegram.org")) {
       telegramCalls += 1;
@@ -3989,13 +4067,105 @@ test("monitor ignores an older SmartHistory sequence and never downgrades or not
     throw new Error(`Unexpected URL: ${value}`);
   };
 
-  const summary = await runMonitor(monitorEnv, { reason: "manual_test" });
-  assert.equal(summary.updated, 0);
+  for (const sequence of [older.sequence, current.sequence, current.sequence + 1]) {
+    incomingSequence = sequence;
+    const summary = await runMonitor(monitorEnv, { reason: "manual_test" });
+    assert.equal(summary.checked, 1);
+    assert.equal(summary.updated, 0);
+  }
   assert.equal(telegramCalls, 0);
-  assert.equal(await kv.get("firmware:last:SM-S9480:TGY"), current);
-  const runtime = await getMonitorRuntime(monitorEnv, "SM-S9480", "TGY");
-  assert.equal(runtime.lastSequence, 4);
-  assert.equal(runtime.lastVersion, current);
+  assert.equal(await kv.get(baselineKey), current.version);
+  const runtime = await getMonitorRuntime(monitorEnv, model, localCsc);
+  assert.equal(runtime.lastSequence, current.sequence);
+  assert.equal(runtime.lastVersion, current.version);
+  assert.equal(runtime.lastBuildDate, current.openDate);
+  assert.equal(await storage.get("positive"), undefined);
+});
+
+test("firmware ordering is independent for every model and CSC across monitor, query and refresh", async () => {
+  const targets = [
+    { model: "SM-S928B", csc: "EUX", sequence: 125, revision: 4 },
+    { model: "SM-S928B", csc: "XSG", sequence: 87, revision: 2 },
+    { model: "SM-F9560", csc: "TGY", sequence: 29, revision: 6 },
+    { model: "SM-X930", csc: "CHN", sequence: 9, revision: 3 }
+  ];
+  const version = ({ model, csc, revision }, step = 0) => {
+    const code = model.slice(3);
+    // A build published later can have a version code that sorts earlier.
+    const suffix = step > 0 ? `DXJ${revision}` : `DXK${revision + step}`;
+    const pda = `${code}XXU4${suffix}`;
+    return `${pda}/${code}${csc}4${suffix}/${pda}`;
+  };
+  const notifications = [];
+  const coordinators = new Map();
+  const monitorEnv = {
+    FIRMWARE_KV: memoryKv(),
+    TELEGRAM_BOT_TOKEN: "test-token",
+    TELEGRAM_CHAT_ID: "999",
+    NOTIFY_ON_FIRST_RUN: "false",
+    RELEASE_WINDOW_ENABLED: "false",
+    FIRMWARE_QUERY_COORDINATOR: {
+      idFromName: (name) => name,
+      get(key) {
+        if (!coordinators.has(key)) {
+          const storage = memoryDoStorage();
+          coordinators.set(key, new FirmwareQueryCoordinator({ storage }, monitorEnv, { sharedStorage: true }));
+        }
+        return schedulerNamespace(coordinators.get(key)).get();
+      }
+    }
+  };
+  await setMonitorItems(monitorEnv, targets);
+  await setUserLanguage(monitorEnv, "999", "en");
+
+  let step = 0;
+  globalThis.fetch = async (url, init = {}) => {
+    const address = String(url);
+    if (address.includes("GenerateNonce")) return nonceResponse();
+    if (address.includes("SmartHistory")) {
+      const body = String(init.body);
+      const target = targets.find(({ model, csc }) => body.includes(data("BINARY_MODEL_NAME", model)) && body.includes(data("BINARY_LOCAL_CODE", csc)));
+      assert.ok(target, "SmartHistory requests the matching model and CSC");
+      return new Response(historyDocument([historyRow({
+        model: target.model,
+        localCsc: target.csc,
+        sequence: target.sequence + step,
+        version: version(target, step),
+        openDate: `2026112${4 + step}`
+      })]));
+    }
+    if (address.includes("/sendMessage")) {
+      notifications.push(JSON.parse(init.body).text);
+      return Response.json({ ok: true, result: { message_id: notifications.length } });
+    }
+    throw new Error(`Unexpected URL: ${address}`);
+  };
+
+  const checkMonitor = () => runMonitor(monitorEnv, { reason: "manual_test" });
+  assert.equal((await checkMonitor()).initialized, targets.length);
+
+  step = -1;
+  assert.equal((await checkMonitor()).updated, 0);
+  for (const target of targets) {
+    const cached = await coordinatedFirmwareQuery(monitorEnv, target.model, target.csc);
+    const refreshed = await coordinatedFirmwareQuery(monitorEnv, target.model, target.csc, { refresh: true });
+    assert.equal(cached.canonicalCache.latest, version(target));
+    assert.equal(refreshed.canonicalCache.latest, version(target));
+    assert.equal(refreshed.canonicalCache.degraded, true);
+  }
+  assert.equal(notifications.length, 0);
+
+  step = 1;
+  assert.equal((await checkMonitor()).updated, targets.length);
+  for (const target of targets) {
+    const notice = notifications.find((message) => message.includes(`${target.model} · ${target.csc}`));
+    assert.ok(notice);
+    assert.ok(notice.includes(`Old version\n${version(target)}\n\nNew version\n${version(target, 1)}`));
+    const latest = await coordinatedFirmwareQuery(monitorEnv, target.model, target.csc);
+    assert.equal(latest.canonicalCache.latest, version(target, 1));
+  }
+  assert.equal((await checkMonitor()).updated, 0);
+  assert.equal(notifications.length, targets.length);
 });
 
 test("existing baseline without sequence is upgraded silently before future notifications", async () => {
@@ -4087,6 +4257,9 @@ test("durable scheduler never re-enters HOT mode for an older or duplicate-seque
   });
   assert.equal(duplicateSequence.versionChanged, false);
   assert.equal(duplicateSequence.monitorMode, "NORMAL");
+  state = await call("/target-state/get", { model: "SM-S9480", csc: "TGY" });
+  assert.equal(state.runtime.lastVersion, "CURRENT4");
+  assert.equal(state.runtime.lastSequence, 4);
 });
 
 test("administrator help explains role boundaries and administrator setup", () => {

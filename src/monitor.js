@@ -13,6 +13,7 @@ import {
 } from "./config.js";
 import { markFirmwareTargetHot, setFirmwareMemoryCache, setL1Firmware } from "./cache.js";
 import { buildFirmwareCacheRecord, isExactSmartHistory } from "./firmware-cache.js";
+import { parseSmartHistorySequence, smartHistoryRegression } from "./firmware-version.js";
 import { calculatePriorityScore } from "./monitor-intelligence.js";
 import { maybeSendDailyMonitorSummary } from "./services/system-observability.js";
 import {
@@ -600,9 +601,17 @@ async function executeMonitorTarget(env, item, items, now, adminId, schedulerEnt
     if (item.priority === "high" || item.prioritySource === "flagship_linkage") {
       markFirmwareTargetHot(item.model, item.csc, 2 * 60 * 60);
     }
+    const [storedVersion, runtimeBefore] = schedulerOwnsVersion
+      ? [String(schedulerEntry.lastVersion || ""), schedulerEntry.runtime || {}]
+      : await Promise.all([env.FIRMWARE_KV.get(key), getMonitorRuntime(env, item.model, item.csc)]);
+    const oldLatest = storedVersion || runtimeBefore.lastVersion || "";
+    const oldSequence = parseSmartHistorySequence(runtimeBefore.lastSequence);
+    const previousBuildDate = runtimeBefore.lastBuildDate || "";
+    const monitorBaseline = { latest: oldLatest, sequence: oldSequence, buildDate: previousBuildDate };
     const result = await coordinatedFirmwareQuery(env, item.model, item.csc, {
       monitor: true,
       role: "monitor",
+      monitorBaseline,
       // Automatic monitoring must always verify Samsung directly. The
       // coordinator may still join an already-running live request for the
       // exact same target, but positive/negative caches are bypassed.
@@ -614,36 +623,20 @@ async function executeMonitorTarget(env, item, items, now, adminId, schedulerEnt
       error.code = "MONITOR_EXACT_CSC_REQUIRED";
       throw error;
     }
-    const oldLatest = !schedulerOwnsVersion
-      ? await env.FIRMWARE_KV.get(key)
-      : String(schedulerEntry.lastVersion || "");
-    const runtimeBefore = schedulerOwnsVersion
-      ? (schedulerEntry.runtime || {})
-      : await getMonitorRuntime(env, item.model, item.csc);
     const oldFingerprint = firmwareVersionFingerprint(oldLatest);
     const newFingerprint = firmwareVersionFingerprint(parsed.latest);
-    const rawOldSequence = runtimeBefore?.lastSequence;
-    const rawNewSequence = parsed.smartHistory?.sequence;
-    const oldSequence = rawOldSequence !== null && rawOldSequence !== undefined && rawOldSequence !== "" && Number.isFinite(Number(rawOldSequence))
-      ? Number(rawOldSequence)
-      : null;
-    const newSequence = rawNewSequence !== null && rawNewSequence !== undefined && rawNewSequence !== "" && Number.isFinite(Number(rawNewSequence))
-      ? Number(rawNewSequence)
-      : null;
+    const newSequence = parseSmartHistorySequence(parsed.smartHistory?.sequence);
+    const previousCache = result.canonicalCache || result.snapshotRegression ? null : await getFirmwareQueryCache(env, item.model, item.csc);
+    const cacheRegression = result.snapshotRegression ||
+      (isExactSmartHistory(previousCache?.history || previousCache) && smartHistoryRegression(previousCache, parsed));
+    const regression = smartHistoryRegression(monitorBaseline, parsed) || (cacheRegression ? "cache_regression" : "");
     const rolloutBaselineReset = item.rolloutBaselinePending === true;
     // Existing installations may have a saved version from before sequence
     // tracking was introduced. Silently attach the current Samsung sequence
     // once instead of treating that migration as a fresh release.
     const sequenceBaselineReset = !rolloutBaselineReset && Boolean(oldLatest) && oldSequence === null && newSequence !== null;
     const baselineReset = rolloutBaselineReset || sequenceBaselineReset;
-    const staleSnapshot = !baselineReset && oldSequence !== null && newSequence !== null && newSequence < oldSequence;
-    const sequenceMissingSnapshot = !baselineReset && oldSequence !== null && newSequence === null;
-    const sameSequence = !baselineReset && oldSequence !== null && newSequence !== null && newSequence === oldSequence;
-    const versionChanged = !baselineReset && !staleSnapshot && !sequenceMissingSnapshot && Boolean(oldLatest) && oldFingerprint !== newFingerprint && (
-      oldSequence !== null && newSequence !== null
-        ? newSequence > oldSequence
-        : true
-    );
+    const versionChanged = !baselineReset && !regression && Boolean(oldLatest) && oldFingerprint !== newFingerprint;
     const successMetadata = {
       versionChanged,
       officialUpdateAt: versionChanged
@@ -657,27 +650,30 @@ async function executeMonitorTarget(env, item, items, now, adminId, schedulerEnt
       queryShared: Boolean(result.coordinator?.shared || result.queryTiming?.singleFlightJoined)
     };
 
-    if (staleSnapshot || sequenceMissingSnapshot) {
+    if (regression) {
       // Samsung can briefly return an incomplete/older History snapshot while
       // replicas synchronize. Once a sequence baseline exists, a response
       // without a sequence is also ambiguous. Never downgrade the baseline or
       // global query cache, and never notify users about either snapshot.
+      const retainedMetadata = {
+        ...successMetadata,
+        versionChanged: false,
+        sequence: oldSequence,
+        officialUpdateAt: "",
+        buildDate: previousBuildDate
+      };
       if (!schedulerOwnsVersion) {
         await recordMonitorSuccess(env, item.model, item.csc, now, {
           latest: oldLatest,
-          ...successMetadata,
-          versionChanged: false,
-          sequence: oldSequence
+          ...retainedMetadata
         });
       }
       await recordMonitorEventSafely(env, {
-        type: staleSnapshot ? "stale_snapshot_ignored" : "sequence_missing_snapshot_ignored",
+        type: regression === "sequence_missing" ? "sequence_missing_snapshot_ignored" : "stale_snapshot_ignored",
         model: item.model,
         csc: item.csc,
         name: item.name,
-        detail: staleSnapshot
-          ? `Ignored sequence ${newSequence}; baseline sequence is ${oldSequence}`
-          : `Ignored sequence-less snapshot; baseline sequence is ${oldSequence}`,
+        detail: `Ignored SmartHistory snapshot (${regression}); received sequence ${newSequence ?? "unknown"}, baseline ${oldSequence ?? "unknown"}`,
         source: parsed.source || "Samsung SmartHistory",
         at: now.toISOString()
       });
@@ -687,13 +683,11 @@ async function executeMonitorTarget(env, item, items, now, adminId, schedulerEnt
         boostedTargets: 0,
         latest: oldLatest,
         notificationPromise: null,
-        ...successMetadata,
-        versionChanged: false,
-        sequence: oldSequence
+        ...retainedMetadata
       };
     }
 
-    await writeMonitorGlobalCache(env, item, parsed, result.canonicalCache);
+    await writeMonitorGlobalCache(env, item, parsed, result.canonicalCache, previousCache);
     if (!schedulerOwnsVersion) {
       await recordMonitorSuccess(env, item.model, item.csc, now, {
         latest: parsed.latest,
@@ -736,7 +730,7 @@ async function executeMonitorTarget(env, item, items, now, adminId, schedulerEnt
       return { status: "initialized", boostedTargets: 0, latest: parsed.latest, notificationPromise, ...successMetadata };
     }
 
-    if (sameSequence || (oldFingerprint && oldFingerprint === newFingerprint)) {
+    if (oldFingerprint && oldFingerprint === newFingerprint) {
       if (!schedulerOwnsVersion && oldLatest !== parsed.latest) await env.FIRMWARE_KV.put(key, parsed.latest);
       if (previousFailureCount > 0) {
         await recordMonitorEventSafely(env, {
@@ -817,13 +811,11 @@ async function executeMonitorTarget(env, item, items, now, adminId, schedulerEnt
 function hasNewerMonitorSnapshot(previous, candidate) {
   const previousVersion = String(previous?.lastVersion || "");
   if (!previousVersion || firmwareVersionFingerprint(previousVersion) === firmwareVersionFingerprint(candidate?.latest)) return false;
-  const sequence = (value) => value !== null && value !== undefined && value !== "" && Number.isFinite(Number(value))
-    ? Number(value)
-    : null;
-  const previousSequence = sequence(previous?.lastSequence);
-  const candidateSequence = sequence(candidate?.smartHistory?.sequence);
-  if (previousSequence !== null && candidateSequence !== null) return candidateSequence > previousSequence;
-  return true;
+  return !smartHistoryRegression({
+    latest: previousVersion,
+    sequence: previous.lastSequence,
+    buildDate: previous.lastBuildDate
+  }, candidate);
 }
 
 async function resolveRolloutConfirmationSource(env, item, parsed) {
@@ -836,7 +828,7 @@ async function resolveRolloutConfirmationSource(env, item, parsed) {
       refresh: true
     });
     const candidate = result.parsed;
-    if (!isExactSmartHistory(candidate)) return { item, parsed };
+    if (result.snapshotRegression || !isExactSmartHistory(candidate)) return { item, parsed };
     const runtime = await getMonitorRuntime(env, preferred.model, preferred.csc);
     if (!hasNewerMonitorSnapshot(runtime, candidate)) return { item, parsed };
     return {
@@ -922,8 +914,7 @@ async function mapLimited(items, concurrency, mapper) {
   return results;
 }
 
-async function writeMonitorGlobalCache(env, item, parsed, coordinatedCanonical = null) {
-  const existing = coordinatedCanonical ? null : await getFirmwareQueryCache(env, item.model, item.csc);
+async function writeMonitorGlobalCache(env, item, parsed, coordinatedCanonical, existing) {
   const canonical = coordinatedCanonical || buildFirmwareCacheRecord(env, existing, item.model, item.csc, parsed);
   setL1Firmware(item.model, item.csc, canonical, l1CacheTtlSeconds(env));
   setFirmwareMemoryCache(item.model, item.csc, canonical);

@@ -3,7 +3,6 @@ import { validateModelCsc } from "./targets.js";
 const l1Cache = new Map();
 const firmwareMemoryCache = new Map();
 const hotFirmwareTargets = new Map();
-const inFlightQueries = new Map();
 const negativeCache = new Map();
 
 function normalizeKey(model, csc) {
@@ -105,19 +104,6 @@ export function setFirmwareMemoryCache(model, csc, value, ttlSeconds = 60) {
 
 export function deleteFirmwareMemoryCache(model, csc) {
   return firmwareMemoryCache.delete(normalizeKey(model, csc));
-}
-
-export function singleFlightFirmware(model, csc, factory) {
-  const key = normalizeKey(model, csc);
-  const existing = inFlightQueries.get(key);
-  if (existing) return existing;
-  const promise = Promise.resolve()
-    .then(factory)
-    .finally(() => {
-      if (inFlightQueries.get(key) === promise) inFlightQueries.delete(key);
-    });
-  inFlightQueries.set(key, promise);
-  return promise;
 }
 
 export function getNegativeFirmware(model, csc) {

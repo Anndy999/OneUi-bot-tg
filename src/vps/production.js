@@ -128,7 +128,7 @@ export async function createVpsProductionRuntime({ env = process.env, logger = c
     namespace: "firmware-query-coordinator",
     logger: log,
     maxInstances: config.coordinatorInstanceLimit,
-    createInstance: (ctx) => new FirmwareQueryCoordinator(ctx, workerEnv)
+    createInstance: (ctx) => new FirmwareQueryCoordinator(ctx, workerEnv, { sharedStorage: true })
   });
 
   const context = createVpsRuntimeContext({
