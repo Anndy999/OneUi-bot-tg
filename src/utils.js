@@ -408,7 +408,11 @@ export function formatFirmwareResult(result, options = {}) {
   const latest = normalizeFirmwareVersion(result.latest) || String(result.latest || "").trim();
   const versionLabel = result.requestedVersion
     ? (lang === "en" ? "Selected version" : "指定版本")
-    : (lang === "en" ? "Latest version" : "最新版本");
+    : result.sourceType === "version_xml"
+      ? (lang === "en" ? "Latest public FOTA version" : "FOTA 公开版本")
+      : (result.degraded || options.stale)
+        ? (lang === "en" ? "Last confirmed version" : "上次确认的版本")
+        : (lang === "en" ? "Latest version" : "最新版本");
   const hasBuildDate = buildDate && !/^(未知|unknown|n\/a|none|null|\?+)$/i.test(buildDate);
 
   if (lang === "en") {

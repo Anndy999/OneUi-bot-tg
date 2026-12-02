@@ -1,4 +1,5 @@
 import { docUrl, firmwareVersionFingerprint, normalizeFirmwareVersion } from "./utils.js";
+import { parseSmartHistorySequence } from "./firmware-version.js";
 import { validateModelCsc } from "./targets.js";
 
 const FUS_BASE = "https://neofussvr.sslcs.cdngc.net";
@@ -918,8 +919,7 @@ export function parseSmartHistoryRows(xml, model, csc) {
     const rawLatest = tagValue(block, "BINARY_SW_VERSION");
     const latest = normalizeFirmwareVersion(rawLatest);
     const parts = latest.split("/").map((part) => part.trim()).filter(Boolean);
-    const sequenceText = tagValue(block, "BINARY_SEQUENCE");
-    const sequence = Number(sequenceText);
+    const sequence = parseSmartHistorySequence(tagValue(block, "BINARY_SEQUENCE"));
     const rawAndroid = tagValue(block, "BINARY_OS_NAME");
     const localCode = tagValue(block, "BINARY_LOCAL_CODE").toUpperCase();
     const buyerCode = tagValue(block, "BINARY_BUYER_CODE").toUpperCase();
@@ -951,7 +951,7 @@ export function parseSmartHistoryRows(xml, model, csc) {
       modem: parts[2] || parts[0] || "N/A",
       rawAndroid,
       android: rawAndroid || "\u672A\u77E5",
-      sequence: Number.isFinite(sequence) ? sequence : null,
+      sequence,
       openDate: tagValue(block, "BINARY_OPEN_DATE"),
       securityPatch: tagValue(block, "BINARY_SECURITY_PATCH_LEVEL") || tagValue(block, "BINARY_SECURITY_PATCH"),
       displayVersion: tagValue(block, "BINARY_SW_DISPLAYVERSION"),

@@ -1,5 +1,6 @@
 import { validateModelCsc } from "./targets.js";
 import { normalizeMonitorItems } from "./config.js";
+import { parseSmartHistorySequence, smartHistoryRegression } from "./firmware-version.js";
 import { randomId } from "./runtime/random-id.js";
 import {
   normalizeMonitorIntervalSettings,
@@ -752,29 +753,18 @@ export class MonitorScheduler {
     let nextVersion = body.lastVersion || previousVersion;
     const status = String(body.status || "");
     const baselineReset = status === "baseline";
-    const previousSequence = current.lastSequence !== null && current.lastSequence !== undefined && current.lastSequence !== "" && Number.isFinite(Number(current.lastSequence))
-      ? Number(current.lastSequence)
-      : null;
-    let nextSequence = body.sequence !== undefined && body.sequence !== null && body.sequence !== "" && Number.isFinite(Number(body.sequence))
-      ? Number(body.sequence)
-      : previousSequence;
-    const staleSequence = !baselineReset &&
-      previousSequence !== null &&
-      nextSequence !== null &&
-      nextSequence < previousSequence;
-    if (staleSequence) {
-      // A temporarily incomplete SmartHistory response must never move the
-      // authoritative baseline backwards. Otherwise the older snapshot could
-      // be re-announced as a "new" release when Samsung returns the latest row
-      // again on the next check.
-      nextVersion = previousVersion;
-      nextSequence = previousSequence;
-    }
-    const versionChanged = !baselineReset && !staleSequence && Boolean(previousVersion && nextVersion) && previousVersion !== nextVersion && (
-      previousSequence !== null && nextSequence !== null
-        ? nextSequence > previousSequence
-        : true
+    const previousSequence = parseSmartHistorySequence(current.lastSequence);
+    let nextSequence = parseSmartHistorySequence(body.sequence);
+    const regression = !baselineReset && (nextSequence !== null || nextVersion !== previousVersion) && smartHistoryRegression(
+      { latest: previousVersion, sequence: previousSequence, buildDate: current.lastBuildDate },
+      { latest: nextVersion, sequence: nextSequence, buildDate: body.buildDate }
     );
+    if (regression) {
+      nextVersion = previousVersion;
+      nextSequence = null;
+    }
+    const versionChanged = !baselineReset && !regression && Boolean(previousVersion && nextVersion) && previousVersion !== nextVersion;
+    const detectedUpdate = !regression && (versionChanged || status === "updated");
     let monitorMode = String(current.monitorMode || "NORMAL").toUpperCase();
     let modeUntil = Number(current.modeUntil || 0);
     let nextCheckAt = Math.max(now, Number(body.nextCheckAt || now));
@@ -794,7 +784,7 @@ export class MonitorScheduler {
       // the existing runtime and the caller-provided next permitted time.
     } else {
       failureCount = 0;
-      if (versionChanged || status === "updated") {
+      if (detectedUpdate) {
         monitorMode = "HOT";
         modeUntil = now + this.envSeconds("MONITOR_HOT_DURATION_SECONDS", 180, 30, 1800) * 1000;
         nextCheckAt = Math.min(nextCheckAt, now + hotMs);
@@ -843,11 +833,11 @@ export class MonitorScheduler {
       lastError: status === "failed" ? String(body.error || "").slice(0, 500) : (status === "skipped" ? String(current.lastError || "") : ""),
       errorClass: status === "failed" ? String(body.errorClass || "transient") : (status === "skipped" ? String(current.errorClass || "") : ""),
       lastVersionChangedAt: versionChanged ? now : Number(current.lastVersionChangedAt || 0),
-      lastOfficialUpdateAt: body.officialUpdateAt
+      lastOfficialUpdateAt: !regression && body.officialUpdateAt
         ? (Date.parse(body.officialUpdateAt) || Number(current.lastOfficialUpdateAt || 0))
         : (versionChanged ? now : Number(current.lastOfficialUpdateAt || 0)),
-      lastBuildDate: String(body.buildDate || current.lastBuildDate || ""),
-      lastSequence: nextSequence,
+      lastBuildDate: String((!regression && body.buildDate) || current.lastBuildDate || ""),
+      lastSequence: baselineReset ? nextSequence : (nextSequence ?? previousSequence),
       lastQuerySource: status === "failed" || status === "skipped"
         ? String(current.lastQuerySource || "")
         : String(body.querySource || current.lastQuerySource || ""),
@@ -869,7 +859,7 @@ export class MonitorScheduler {
         type: "monitor",
         timestamp: now,
         ok: status !== "failed",
-        updated: versionChanged || status === "updated",
+        updated: detectedUpdate,
         errorClass: status === "failed" ? String(body.errorClass || "transient") : "",
         model: target.model,
         csc: target.csc

@@ -2,7 +2,8 @@ import {
   historyTotalDeadlineMs
 } from "./config.js";
 import { queryFirmwareHybrid } from "./samsung.js";
-import { buildFirmwareCacheRecord } from "./firmware-cache.js";
+import { buildFirmwareCacheRecord, isExactSmartHistory } from "./firmware-cache.js";
+import { smartHistoryRegression } from "./firmware-version.js";
 import { getFirmwareQueryCache, setFirmwareQueryCache } from "./state.js";
 import { validateModelCsc } from "./targets.js";
 
@@ -65,7 +66,13 @@ function compactResult(result) {
   };
 }
 
-function coordinatorEnabled(env) {
+function lastConfirmedResult(result, canonicalCache, now = Date.now()) {
+  if (!isExactSmartHistory(canonicalCache?.history || canonicalCache) ||
+      !(Date.parse(canonicalCache.staleUntil || "") > now)) return null;
+  return { ...result, canonicalCache: { ...canonicalCache, degraded: true, fallbackUsed: true } };
+}
+
+export function coordinatorEnabled(env) {
   return Boolean(env?.FIRMWARE_QUERY_COORDINATOR) &&
     String(env.QUERY_COORDINATOR_ENABLED ?? "true").toLowerCase() !== "false";
 }
@@ -94,7 +101,9 @@ export async function coordinatedFirmwareQuery(env, model, csc, options = {}) {
       model: binding.target.model,
       csc: binding.target.csc,
       refresh: Boolean(options.refresh),
+      allowStaleFallback: options.allowStaleFallback !== false,
       role: options.monitor ? "monitor" : options.role === "admin" ? "admin" : "interactive",
+      ...(options.monitor && options.monitorBaseline ? { monitorBaseline: options.monitorBaseline } : {}),
       releaseMode: String(options.releaseMode || "NORMAL").toUpperCase()
     }),
     signal: AbortSignal.timeout(timeoutMs)
@@ -114,9 +123,10 @@ export async function coordinatedFirmwareQuery(env, model, csc, options = {}) {
 }
 
 export class FirmwareQueryCoordinator {
-  constructor(ctx, env) {
+  constructor(ctx, env, { sharedStorage = false } = {}) {
     this.ctx = ctx;
     this.env = env;
+    this.sharedStorage = sharedStorage;
     this.inFlight = null;
     this.cached = null;
     this.positive = null;
@@ -125,13 +135,11 @@ export class FirmwareQueryCoordinator {
     this.negativeLoaded = false;
   }
 
-  async loadPositive(now) {
-    if (!this.positiveLoaded) {
+  async loadPositive() {
+    if (this.sharedStorage || !this.positiveLoaded) {
       this.positive = await this.ctx.storage.get(POSITIVE_KEY) || null;
       this.positiveLoaded = true;
     }
-    if (!this.positive?.result) return null;
-    if (Number(this.positive.expiresAt || 0) <= now) return null;
     return this.positive;
   }
 
@@ -178,7 +186,7 @@ export class FirmwareQueryCoordinator {
   }
 
   async loadNegative(now) {
-    if (!this.negativeLoaded) {
+    if (this.sharedStorage || !this.negativeLoaded) {
       this.negative = await this.ctx.storage.get("negative") || null;
       this.negativeLoaded = true;
     }
@@ -211,25 +219,31 @@ export class FirmwareQueryCoordinator {
 
     const now = Date.now();
     const refresh = Boolean(body.refresh);
-    if (!refresh && this.cached && this.cached.expiresAt > now) {
+    const role = body.role === "monitor" ? "monitor" : body.role === "admin" ? "admin" : "interactive";
+    const allowStaleFallback = role !== "monitor" && body.allowStaleFallback !== false;
+    if (!refresh && !this.sharedStorage && this.cached && this.cached.expiresAt > now) {
       return Response.json({ ok: true, result: this.cached.result, coordinator: { cacheHit: true, shared: false } });
     }
-    if (!refresh) {
-      const positive = await this.loadPositive(now);
-      if (positive) {
+    const positive = await this.loadPositive();
+    if (!refresh && positive?.result && Number(positive.expiresAt || 0) > now) {
+      if (!this.sharedStorage) {
         this.cached = {
           result: positive.result,
           expiresAt: Math.min(Number(positive.expiresAt || now), now + cacheTtlMs(this.env))
         };
-        return Response.json({
-          ok: true,
-          result: positive.result,
-          coordinator: { cacheHit: true, cacheLayer: "do_storage", shared: false }
-        });
       }
+      return Response.json({
+        ok: true,
+        result: positive.result,
+        coordinator: { cacheHit: true, cacheLayer: "do_storage", shared: false }
+      });
     }
     if (!refresh) await this.loadNegative(now);
     if (!refresh && this.negative && this.negative.expiresAt > now) {
+      const retained = allowStaleFallback && lastConfirmedResult(positive?.result, positive?.result?.canonicalCache, now);
+      if (retained) {
+        return Response.json({ ok: true, result: retained, coordinator: { cacheHit: true, cacheLayer: "stale", shared: false } });
+      }
       return Response.json({
         ok: false,
         error: this.negative.error,
@@ -241,7 +255,6 @@ export class FirmwareQueryCoordinator {
 
     const shared = Boolean(this.inFlight);
     if (!this.inFlight) {
-      const role = body.role === "monitor" ? "monitor" : body.role === "admin" ? "admin" : "interactive";
       this.inFlight = Promise.resolve()
         .then(() => queryFirmwareHybrid(this.env, target.model, target.csc, {
           role,
@@ -250,10 +263,12 @@ export class FirmwareQueryCoordinator {
         }))
         .then(async (result) => {
           const isExactHistory = result.parsed?.sourceType === "smart_history";
-          const previousCanonical = isExactHistory && (
-            this.positive?.result?.canonicalCache ||
-            (this.env.FIRMWARE_KV ? await getFirmwareQueryCache(this.env, target.model, target.csc) : null)
-          );
+          if (isExactHistory && role === "monitor" && smartHistoryRegression(body.monitorBaseline, result.parsed)) {
+            return compactResult({ ...result, snapshotRegression: true });
+          }
+          const previousCanonical = this.positive?.result?.canonicalCache || (isExactHistory
+            ? await getFirmwareQueryCache(this.env, target.model, target.csc)
+            : null);
           const canonicalCache = isExactHistory
             ? buildFirmwareCacheRecord(
               this.env,
@@ -263,29 +278,39 @@ export class FirmwareQueryCoordinator {
               result.parsed
             )
             : null;
+          const snapshotRegression = Boolean(canonicalCache && canonicalCache === previousCanonical);
+          if (snapshotRegression) {
+            return compactResult({
+              ...result,
+              snapshotRegression,
+              canonicalCache: { ...previousCanonical, degraded: true, fallbackUsed: true }
+            });
+          }
           const compact = compactResult({ ...result, canonicalCache });
           const now = Date.now();
-          this.cached = {
-            result: compact,
-            expiresAt: now + cacheTtlMs(this.env)
-          };
-          if (!canonicalCache) return compact;
-          this.positive = {
-            result: compact,
-            expiresAt: Math.min(
-              now + storageCacheTtlMs(this.env),
-              Date.parse(canonicalCache.freshUntil || "") || now + storageCacheTtlMs(this.env)
-            ),
-            storedAt: now
-          };
-          this.positiveLoaded = true;
-          await this.ctx.storage.put(POSITIVE_KEY, this.positive);
-          this.negative = null;
-          this.negativeLoaded = true;
-          await this.ctx.storage.delete("negative");
-          const mirrorPromise = this.mirrorCanonical(target, canonicalCache).catch(() => {});
-          if (this.ctx.waitUntil) this.ctx.waitUntil(mirrorPromise);
-          else await mirrorPromise;
+          if (canonicalCache) {
+            const nextPositive = {
+              result: compact,
+              expiresAt: Math.min(now + storageCacheTtlMs(this.env), Date.parse(canonicalCache.freshUntil)),
+              storedAt: now
+            };
+            await this.ctx.storage.put(POSITIVE_KEY, nextPositive);
+            this.positive = nextPositive;
+            this.positiveLoaded = true;
+            await this.ctx.storage.delete("negative");
+            this.negative = null;
+            this.negativeLoaded = true;
+            const mirrorPromise = this.mirrorCanonical(target, canonicalCache).catch(() => {});
+            if (this.ctx.waitUntil) this.ctx.waitUntil(mirrorPromise);
+            else await mirrorPromise;
+          }
+          if (!this.sharedStorage && (canonicalCache || !this.positive?.result?.canonicalCache)) {
+            const expiresAt = now + cacheTtlMs(this.env);
+            this.cached = {
+              result: compact,
+              expiresAt: canonicalCache ? Math.min(expiresAt, Date.parse(canonicalCache.freshUntil)) : expiresAt
+            };
+          }
           return compact;
         })
         .catch(async (error) => {
@@ -312,8 +337,21 @@ export class FirmwareQueryCoordinator {
 
     try {
       const result = await this.inFlight;
-      return Response.json({ ok: true, result, coordinator: { cacheHit: false, shared } });
+      if (role !== "monitor" && result.snapshotRegression && !result.canonicalCache) {
+        return Response.json({
+          ok: false,
+          error: "SmartHistory returned an older firmware record",
+          code: "FIRMWARE_SNAPSHOT_REGRESSION"
+        }, { status: 502 });
+      }
+      const retained = allowStaleFallback && result.parsed?.sourceType === "version_xml" &&
+        lastConfirmedResult(result, positive?.result?.canonicalCache);
+      return Response.json({ ok: true, result: retained || result, coordinator: { cacheHit: false, shared } });
     } catch (error) {
+      const retained = allowStaleFallback && lastConfirmedResult(positive?.result, positive?.result?.canonicalCache);
+      if (retained) {
+        return Response.json({ ok: true, result: retained, coordinator: { cacheHit: true, cacheLayer: "stale", shared } });
+      }
       return Response.json({
         ok: false,
         error: String(error?.message || error),

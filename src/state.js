@@ -16,6 +16,7 @@ import {
   queryRateLimitSeconds
 } from "./config.js";
 import { ackedUpdateKey, buildUserQueryCacheKey, firmwareVersionFingerprint, pendingUpdateKey } from "./utils.js";
+import { parseSmartHistorySequence } from "./firmware-version.js";
 import {
   claimSchedulerCronSlot,
   claimSchedulerDailyModelQuery,
@@ -821,9 +822,7 @@ function normalizeRuntime(value = {}) {
     lastOfficialUpdateAt: value?.lastOfficialUpdateAt || "",
     lastPeerUpdateAt: value?.lastPeerUpdateAt || "",
     lastBuildDate: value?.lastBuildDate || "",
-    lastSequence: rawSequence !== null && rawSequence !== undefined && rawSequence !== "" && Number.isFinite(Number(rawSequence))
-      ? Number(rawSequence)
-      : null,
+    lastSequence: parseSmartHistorySequence(rawSequence),
     priorityScore: Math.max(0, Math.min(100, Number(value?.priorityScore || 0))),
     lastCheckedAt: value?.lastCheckedAt || "",
     nextCheckAt: value?.nextCheckAt || "",
@@ -869,7 +868,7 @@ export async function recordMonitorSuccess(env, model, csc, checkedAt = new Date
     lastVersionChangedAt: changedAt || current.lastVersionChangedAt,
     lastOfficialUpdateAt: metadata.officialUpdateAt || changedAt || current.lastOfficialUpdateAt,
     lastBuildDate: metadata.buildDate || current.lastBuildDate,
-    lastSequence: Number.isFinite(Number(metadata.sequence)) ? Number(metadata.sequence) : current.lastSequence,
+    lastSequence: parseSmartHistorySequence(metadata.sequence) ?? current.lastSequence,
     lastQuerySource: metadata.querySource || current.lastQuerySource,
     lastQueryMode: metadata.queryMode || current.lastQueryMode,
     lastQueryCacheHit: metadata.queryCacheHit === undefined ? current.lastQueryCacheHit : Boolean(metadata.queryCacheHit),
