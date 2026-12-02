@@ -23,7 +23,7 @@ import {
   setMonitorIntervalSettings,
   syncMonitorScheduler
 } from "../src/monitor-scheduler.js";
-import { FirmwareQueryCoordinator } from "../src/firmware-query-coordinator.js";
+import { FirmwareQueryCoordinator, coordinatedFirmwareQuery } from "../src/firmware-query-coordinator.js";
 import { enqueueTelegramNotification, processNotificationQueue } from "../src/notification-queue.js";
 import { queryFirmwareHybrid } from "../src/samsung.js";
 import worker, { displayFirmwareFileName, openListFirmwareUrl } from "../src/index.js";
@@ -4080,6 +4080,92 @@ test("monitor never announces Korean BZK1 after BZK5 or replaces the confirmed b
   assert.equal(runtime.lastVersion, current.version);
   assert.equal(runtime.lastBuildDate, current.openDate);
   assert.equal(await storage.get("positive"), undefined);
+});
+
+test("firmware ordering is independent for every model and CSC across monitor, query and refresh", async () => {
+  const targets = [
+    { model: "SM-S928B", csc: "EUX", sequence: 125, revision: 4 },
+    { model: "SM-S928B", csc: "XSG", sequence: 87, revision: 2 },
+    { model: "SM-F9560", csc: "TGY", sequence: 29, revision: 6 },
+    { model: "SM-X930", csc: "CHN", sequence: 9, revision: 3 }
+  ];
+  const version = ({ model, csc, revision }, step = 0) => {
+    const code = model.slice(3);
+    // A build published later can have a version code that sorts earlier.
+    const suffix = step > 0 ? `DXJ${revision}` : `DXK${revision + step}`;
+    const pda = `${code}XXU4${suffix}`;
+    return `${pda}/${code}${csc}4${suffix}/${pda}`;
+  };
+  const notifications = [];
+  const coordinators = new Map();
+  const monitorEnv = {
+    FIRMWARE_KV: memoryKv(),
+    TELEGRAM_BOT_TOKEN: "test-token",
+    TELEGRAM_CHAT_ID: "999",
+    NOTIFY_ON_FIRST_RUN: "false",
+    RELEASE_WINDOW_ENABLED: "false",
+    FIRMWARE_QUERY_COORDINATOR: {
+      idFromName: (name) => name,
+      get(key) {
+        if (!coordinators.has(key)) {
+          const storage = memoryDoStorage();
+          coordinators.set(key, new FirmwareQueryCoordinator({ storage }, monitorEnv, { sharedStorage: true }));
+        }
+        return schedulerNamespace(coordinators.get(key)).get();
+      }
+    }
+  };
+  await setMonitorItems(monitorEnv, targets);
+  await setUserLanguage(monitorEnv, "999", "en");
+
+  let step = 0;
+  globalThis.fetch = async (url, init = {}) => {
+    const address = String(url);
+    if (address.includes("GenerateNonce")) return nonceResponse();
+    if (address.includes("SmartHistory")) {
+      const body = String(init.body);
+      const target = targets.find(({ model, csc }) => body.includes(data("BINARY_MODEL_NAME", model)) && body.includes(data("BINARY_LOCAL_CODE", csc)));
+      assert.ok(target, "SmartHistory requests the matching model and CSC");
+      return new Response(historyDocument([historyRow({
+        model: target.model,
+        localCsc: target.csc,
+        sequence: target.sequence + step,
+        version: version(target, step),
+        openDate: `2026112${4 + step}`
+      })]));
+    }
+    if (address.includes("/sendMessage")) {
+      notifications.push(JSON.parse(init.body).text);
+      return Response.json({ ok: true, result: { message_id: notifications.length } });
+    }
+    throw new Error(`Unexpected URL: ${address}`);
+  };
+
+  const checkMonitor = () => runMonitor(monitorEnv, { reason: "manual_test" });
+  assert.equal((await checkMonitor()).initialized, targets.length);
+
+  step = -1;
+  assert.equal((await checkMonitor()).updated, 0);
+  for (const target of targets) {
+    const cached = await coordinatedFirmwareQuery(monitorEnv, target.model, target.csc);
+    const refreshed = await coordinatedFirmwareQuery(monitorEnv, target.model, target.csc, { refresh: true });
+    assert.equal(cached.canonicalCache.latest, version(target));
+    assert.equal(refreshed.canonicalCache.latest, version(target));
+    assert.equal(refreshed.canonicalCache.degraded, true);
+  }
+  assert.equal(notifications.length, 0);
+
+  step = 1;
+  assert.equal((await checkMonitor()).updated, targets.length);
+  for (const target of targets) {
+    const notice = notifications.find((message) => message.includes(`${target.model} · ${target.csc}`));
+    assert.ok(notice);
+    assert.ok(notice.includes(`Old version\n${version(target)}\n\nNew version\n${version(target, 1)}`));
+    const latest = await coordinatedFirmwareQuery(monitorEnv, target.model, target.csc);
+    assert.equal(latest.canonicalCache.latest, version(target, 1));
+  }
+  assert.equal((await checkMonitor()).updated, 0);
+  assert.equal(notifications.length, targets.length);
 });
 
 test("existing baseline without sequence is upgraded silently before future notifications", async () => {
